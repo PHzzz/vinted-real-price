@@ -2,7 +2,7 @@
 // @name         Vinted Real Price
 // @name:it      Vinted Real Price – prezzo reale con spedizione
 // @namespace    https://github.com/r-carissimi
-// @version      1.2.0
+// @version      1.3.0
 // @description  Shows the price you'll actually pay on Vinted (item + buyer protection fee + cheapest shipping) and adds a "Real price" sort option.
 // @description:it Mostra il prezzo che pagherai davvero su Vinted (articolo + commissione + spedizione più economica) e aggiunge l'ordinamento per prezzo reale.
 // @author       r-carissimi
@@ -49,14 +49,31 @@
   // www.vinted.it -> https://api.edge.vinted.it (same pattern on every Vinted domain)
   const API_BASE = 'https://api.edge.' + location.hostname.replace(/^www\./, '');
   const CONCURRENCY = 6;
+  // Vinted's 429 says nothing about when to come back. Measured in December 2026, the limit is
+  // 60 calls per clock minute, so a wait never runs past the start of the next one. MARGIN
+  // allows for a PC clock that is slightly fast.
+  const LIMIT_WINDOW_MS = 60 * 1000;
+  const LIMIT_RESET_MARGIN_MS = 1000;
+  // Until then, and in case the limit changes or the PC clock is off, the wait doubles with
+  // every further 429, from BASE up to MAX.
+  const BACKOFF_BASE_MS = 1000;
+  const BACKOFF_MAX_MS = 10 * 1000;
+  // This many calls in a row must get through before the backoff is eased by one step.
+  const RECOVERY_CALLS = 5;
+  // After any other error, how long a listing is left alone before a scan may retry it.
+  const ERROR_COOLDOWN_MS = 30 * 1000;
+  // Short loads (a single item page) finish before the progress bar would show up.
+  const PROGRESS_SHOW_DELAY_MS = 300;
+  const PROGRESS_HIDE_DELAY_MS = 600;
   const CACHE_TTL_MS = 30 * 60 * 1000;
   // Bump when the shape of cached data changes, so stale entries are ignored.
   const CACHE_PREFIX = 'vrp:v1:';
   const UNKNOWN_ORDER = 999999999;
   const SORT_VALUE = 'vrp_real_price';
 
-  // Catalog cards: product-item-id-123--breakdown. Home feed: feed-item--breakdown (id only in the link).
-  const ITEM_TESTID_RE = /^product-item-id-(\d+)--breakdown$/;
+  // Catalog cards: product-item-id-123--breakdown. Lists on item pages: other_user_items-123--breakdown
+  // (the seller's other items) and similar_items-123--breakdown. Home feed: feed-item--breakdown (id only in the link).
+  const ITEM_TESTID_RE = /^(?:product-item-id|other_user_items|similar_items)-(\d+)--breakdown$/;
   const ITEM_HREF_RE = /\/items\/(\d+)/;
   const ITEM_PAGE_RE = /^\/items\/(\d+)/;
 
@@ -86,6 +103,8 @@
       fee: 'fee',
       shipping: 'shipping (cheapest)',
       freeShipping: 'free shipping',
+      progress: 'Shipping prices',
+      throttled: 'slowed down by Vinted',
     },
     it: {
       inclShipping: 'incl. sped.',
@@ -97,6 +116,8 @@
       fee: 'commissione',
       shipping: 'spedizione (minima)',
       freeShipping: 'spedizione gratis',
+      progress: 'Prezzi di spedizione',
+      throttled: 'rallentato da Vinted',
     },
     fr: {
       inclShipping: 'livraison incl.',
@@ -108,6 +129,8 @@
       fee: 'frais',
       shipping: 'livraison (min.)',
       freeShipping: 'livraison gratuite',
+      progress: 'Frais de livraison',
+      throttled: 'ralenti par Vinted',
     },
     de: {
       inclShipping: 'inkl. Versand',
@@ -119,6 +142,8 @@
       fee: 'Gebühr',
       shipping: 'Versand (günstigster)',
       freeShipping: 'kostenloser Versand',
+      progress: 'Versandpreise',
+      throttled: 'von Vinted gedrosselt',
     },
     es: {
       inclShipping: 'envío incl.',
@@ -130,6 +155,8 @@
       fee: 'tarifa',
       shipping: 'envío (mín.)',
       freeShipping: 'envío gratis',
+      progress: 'Precios de envío',
+      throttled: 'ralentizado por Vinted',
     },
   };
 
@@ -149,8 +176,18 @@
   // ---------------------------------------------------------------------------
 
   const memo = new Map(); // id -> Promise<info>
+  const jobs = new Map(); // id -> job that is queued or running
   const queue = [];
   let active = 0;
+
+  // The rate limit applies to all calls together, so the backoff is shared by the whole queue.
+  let throttleLevel = 0; // number of doublings in effect, 0 = full speed
+  let passedCalls = 0; // calls that got through since the level last changed
+  let backoffRound = 0;
+  let backoffTimer = null;
+
+  // price element -> id of the listing whose price it is waiting for
+  const waitingFor = new WeakMap();
 
   function cacheGet(id) {
     try {
@@ -171,22 +208,90 @@
     }
   }
 
+  // With long waits the user may have moved on: don't spend the limit on cards that are gone.
+  function isWanted(job) {
+    for (const el of job.els) {
+      if (el.isConnected && waitingFor.get(el) === job.id) return true;
+    }
+    return false;
+  }
+
   function pump() {
-    while (active < CONCURRENCY && queue.length) {
+    if (backoffTimer) return;
+    // while throttled, probe with one call at a time
+    const limit = throttleLevel > 0 ? 1 : CONCURRENCY;
+    while (active < limit && queue.length) {
       const job = queue.shift();
+      if (!isWanted(job)) {
+        memo.delete(job.id); // if the listing comes back, the next scan asks again
+        settle(job, job.reject, new Error('listing left the page'));
+        continue;
+      }
       active++;
-      job().finally(() => {
+      run(job).finally(() => {
         active--;
         pump();
       });
     }
   }
 
-  function enqueue(fn) {
+  function backOff() {
+    const delay = Math.min(BACKOFF_BASE_MS * 2 ** throttleLevel, BACKOFF_MAX_MS) * (1 + Math.random() * 0.2);
+    const untilReset = LIMIT_WINDOW_MS - (Date.now() % LIMIT_WINDOW_MS) + LIMIT_RESET_MARGIN_MS;
+    // stop counting at the maximum, or getting back to full speed would take ever longer
+    if (BACKOFF_BASE_MS * 2 ** (throttleLevel - 1) < BACKOFF_MAX_MS) throttleLevel++;
+    passedCalls = 0;
+    backoffRound++;
+    backoffTimer = setTimeout(() => {
+      backoffTimer = null;
+      pump();
+    }, Math.min(delay, untilReset));
+  }
+
+  async function run(job) {
+    const round = backoffRound;
+    try {
+      const r = await fetch(`${API_BASE}/pricing/public/api/v1/items/${job.id}/services`, {
+        credentials: 'include',
+      });
+      // Calls sent before the latest backoff started say nothing about whether it was long enough.
+      const current = round === backoffRound;
+      if (r.status === 429) {
+        queue.unshift(job);
+        if (current) backOff();
+        updateProgress();
+        return;
+      }
+      if (current && throttleLevel > 0 && ++passedCalls >= RECOVERY_CALLS) {
+        passedCalls = 0;
+        throttleLevel--;
+      }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const info = parseServices(await r.json());
+      cacheSet(job.id, info);
+      settle(job, job.resolve, info);
+    } catch (e) {
+      setTimeout(() => memo.delete(job.id), ERROR_COOLDOWN_MS);
+      settle(job, job.reject, e);
+    }
+  }
+
+  function enqueue(id, priceEl) {
     return new Promise((resolve, reject) => {
-      queue.push(() => fn().then(resolve, reject));
+      const job = { id, els: new Set([priceEl]), resolve, reject };
+      jobs.set(id, job);
+      queue.push(job);
+      progress.total++;
+      updateProgress();
       pump();
     });
+  }
+
+  function settle(job, how, value) {
+    jobs.delete(job.id);
+    how(value);
+    progress.done++;
+    updateProgress();
   }
 
   function parseServices(j) {
@@ -208,23 +313,13 @@
     };
   }
 
-  function getInfo(id) {
+  function getInfo(id, priceEl) {
+    const job = jobs.get(id);
+    if (job) job.els.add(priceEl);
     if (memo.has(id)) return memo.get(id);
     const cached = cacheGet(id);
-    const p = cached
-      ? Promise.resolve(cached)
-      : enqueue(async () => {
-          const r = await fetch(`${API_BASE}/pricing/public/api/v1/items/${id}/services`, {
-            credentials: 'include',
-          });
-          if (!r.ok) throw new Error('HTTP ' + r.status);
-          const info = parseServices(await r.json());
-          cacheSet(id, info);
-          return info;
-        });
+    const p = cached ? Promise.resolve(cached) : enqueue(id, priceEl);
     memo.set(id, p);
-    // on failure, allow a retry on the next scan
-    p.catch(() => memo.delete(id));
     return p;
   }
 
@@ -280,16 +375,24 @@
   }
 
   function applyPrice(priceEl, id, gridItem, isSidebar) {
-    if (hasOverlay(priceEl, id)) return;
+    if (hasOverlay(priceEl, id) || waitingFor.get(priceEl) === id) return;
     const labelEl = priceEl.parentElement.querySelector(SEL.feeLabel);
 
-    getInfo(id).then(
+    // If the page reused this card for another listing, don't leave the old price on it.
+    removeOverlay(priceEl);
+    if (labelEl) removeOverlay(labelEl);
+    if (gridItem) delete gridItem.dataset.vrpReal;
+
+    waitingFor.set(priceEl, id);
+    getInfo(id, priceEl).then(
       (info) => {
+        if (waitingFor.get(priceEl) !== id) return; // reused for another listing meanwhile
+        waitingFor.delete(priceEl);
         if (!priceEl.isConnected) return;
         let price, label;
         if (info.real != null) {
           price = info.real;
-          label = isSidebar ? T.inclFeeShipping : T.inclShipping;
+          label = `${isSidebar ? T.inclFeeShipping : T.inclShipping} (${fmt(info.shipping, info.currency)})`;
         } else if (info.pickupOnly) {
           price = info.total;
           label = T.pickupOnly;
@@ -304,7 +407,8 @@
         }
       },
       () => {
-        // network error: Vinted's price stays, the next scan retries
+        // Vinted's price stays; a scan after the cool-off retries (a 429 never ends up here)
+        if (waitingFor.get(priceEl) === id) waitingFor.delete(priceEl);
       }
     );
   }
@@ -433,6 +537,95 @@
     );
 
     syncSortUi();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Progress bar (lower right corner, only while prices are being fetched)
+  // ---------------------------------------------------------------------------
+
+  const progress = { total: 0, done: 0 }; // API calls only, cached prices don't count
+  let bar = null;
+  let showTimer = null;
+  let hideTimer = null;
+
+  // Lives in a shadow root: the MutationObserver doesn't see its updates (they would trigger
+  // endless scans) and Vinted's styles don't reach it.
+  function createBar() {
+    const host = document.createElement('div');
+    host.setAttribute('data-vrp-progress', '');
+    const root = host.attachShadow({ mode: 'open' });
+    const add = (parent, tag, cls, text) => {
+      const el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (text) el.textContent = text;
+      return parent.appendChild(el);
+    };
+    add(root, 'style', '', `
+      .box {
+        position: fixed; right: 16px; bottom: 16px; z-index: 2147483647;
+        box-sizing: border-box; width: 260px; padding: 10px 12px;
+        border-radius: 8px; background: #fff; box-shadow: 0 2px 12px rgba(0, 0, 0, .25);
+        font: 12px/1.4 system-ui, sans-serif; color: #171717;
+        pointer-events: none; opacity: 0; visibility: hidden;
+        transition: opacity .2s, visibility .2s;
+      }
+      .box.visible { opacity: 1; visibility: visible; }
+      .text { display: flex; justify-content: space-between; gap: 8px; }
+      .count { font-variant-numeric: tabular-nums; white-space: nowrap; }
+      .track { height: 6px; margin-top: 6px; border-radius: 3px; background: #e5e5e5; overflow: hidden; }
+      .fill { width: 0; height: 100%; border-radius: 3px; background: #007782; transition: width .2s, background-color .2s; }
+      .note { display: none; margin-top: 4px; color: #92400e; }
+      .throttled .fill { background: #f59e0b; }
+      .throttled .note { display: block; }
+    `);
+    const box = add(root, 'div', 'box');
+    box.setAttribute('role', 'progressbar');
+    box.setAttribute('aria-label', T.progress);
+    box.setAttribute('aria-valuemin', 0);
+    const text = add(box, 'div', 'text');
+    add(text, 'span', '', T.progress);
+    const count = add(text, 'span', 'count');
+    const fill = add(add(box, 'div', 'track'), 'div', 'fill');
+    add(box, 'div', 'note', T.throttled);
+    return { host, box, count, fill };
+  }
+
+  function paintBar() {
+    if (!bar) return;
+    const { total, done } = progress;
+    bar.count.textContent = `${done} / ${total}`;
+    bar.fill.style.width = `${total ? (done / total) * 100 : 0}%`;
+    bar.box.setAttribute('aria-valuemax', total);
+    bar.box.setAttribute('aria-valuenow', done);
+    bar.box.classList.toggle('throttled', throttleLevel > 0);
+  }
+
+  function showBar() {
+    showTimer = null;
+    if (!bar) bar = createBar();
+    if (!bar.host.isConnected) document.body.appendChild(bar.host);
+    paintBar();
+    bar.box.classList.add('visible');
+  }
+
+  function hideBar() {
+    hideTimer = null;
+    progress.total = progress.done = 0;
+    if (bar) bar.box.classList.remove('visible');
+  }
+
+  function updateProgress() {
+    if (progress.done < progress.total) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+      const visible = bar && bar.host.isConnected && bar.box.classList.contains('visible');
+      if (!visible && !showTimer) showTimer = setTimeout(showBar, PROGRESS_SHOW_DELAY_MS);
+    } else {
+      clearTimeout(showTimer);
+      showTimer = null;
+      if (!hideTimer) hideTimer = setTimeout(hideBar, PROGRESS_HIDE_DELAY_MS);
+    }
+    paintBar();
   }
 
   // ---------------------------------------------------------------------------

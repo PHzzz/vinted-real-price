@@ -12,10 +12,11 @@ Vinted shows the item price and the price "incl." Buyer Protection fee, but the 
 
 ## Features
 
-- **Real price on every card.** Search results, catalog, the home feed and other item grids on Vinted show the full price, labelled `incl. shipping`.
+- **Real price on every card.** Search results, catalog, the home feed and other item grids on Vinted show the full price, with the shipping cost next to it: `10,34 € incl. shipping (2,29 €)`.
 - **Breakdown on hover.** Hover a price to see e.g. `7,00 € item + 1,05 € fee + 2,29 € shipping (cheapest)`.
 - **Sort by real price.** A new *Real price: low to high* entry in Vinted's own *Sort by* menu. It's off by default and turns off again as soon as you pick another sort option.
-- **Item page too.** The price in the item sidebar shows the real total as well.
+- **Item page too.** The price in the item sidebar shows the real total as well, and so do the seller's other items and the similar items further down the page.
+- **Progress bar.** While prices are loading, a small bar in the lower right corner shows how many are done. It turns from teal to amber while Vinted is limiting requests, and disappears when everything is loaded.
 - **Free shipping and pickup-only** items are handled (`free shipping`, `pickup only`).
 - **Localised UI.** English, Italian, French, German and Spanish; other languages fall back to English.
 
@@ -37,17 +38,19 @@ https://api.edge.vinted.<tld>/pricing/public/api/v1/items/<item id>/services
 
 The script calls the same endpoint for each visible item, from the page and with your Vinted session, so the shipping cost is the cheapest option for **your** address, including any shipping discounts. It then shows `total_amount + shipping.final_price`.
 
-- Requests are limited to 6 at a time and cached for 30 minutes in `sessionStorage`. A page of ~100 items loads in well under a second.
+- Requests are limited to 6 at a time and cached for 30 minutes in `sessionStorage`.
+- Vinted accepts about 60 of these requests per clock minute (measured on vinted.lv in December 2026) and answers the rest with HTTP 429, without saying when to retry. The script then pauses all requests and tries again after 1, 2, 4, 8 and then every 10 seconds, but never waits past the start of the next minute. Items that got a 429 stay in the queue until their price is loaded or they leave the page.
 - Nothing is sent anywhere except to Vinted itself. There is no tracking and no external server.
 - Vinted renders the page with React, so the script doesn't edit Vinted's own elements. It hides them and shows a styled copy next to them. Sorting uses CSS `order` on the grid, so Vinted's infinite scroll and pagination keep working.
 
 ## Limitations
 
 - **Sorting reorders the items on the current page only** (about 96 per page), not the whole search. Combine it with Vinted's *Price: low to high* to get the cheapest listings first, then sort them by real price.
+- **Long pages take a while.** Because of Vinted's request limit, only about 60 new prices can load per minute. On a page with ~100 items the first 60 appear almost at once and the rest when the next minute starts.
 - Shipping is the **cheapest available option**, the same "from" price Vinted shows. Your checkout total may be higher if you pick a pricier carrier.
 - If Vinted can't calculate shipping to you, for example when an item can't ship to your country, the original Vinted price is left untouched.
 - This relies on Vinted's internal, undocumented page structure and API. If Vinted changes them, the script may stop working until it's updated.
-- Developed and tested on **vinted.it**. Other Vinted domains use the same structure and API but haven't been tested by a local buyer yet. [Reports are welcome](https://github.com/r-carissimi/vinted-real-price/issues).
+- Developed and tested on **vinted.it**; the request limit handling was tested on **vinted.lv**. Other Vinted domains use the same structure and API but haven't been tested by a local buyer yet. [Reports are welcome](https://github.com/r-carissimi/vinted-real-price/issues).
 
 ## License
 
