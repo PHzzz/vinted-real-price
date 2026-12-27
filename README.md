@@ -16,7 +16,7 @@ Vinted shows the item price and the price "incl." Buyer Protection fee, but the 
 - **Breakdown on hover.** Hover a price to see e.g. `7,00 € item + 1,05 € fee + 2,29 € shipping (cheapest)`.
 - **Sort by real price.** A new *Real price: low to high* entry in Vinted's own *Sort by* menu. It's off by default and turns off again as soon as you pick another sort option.
 - **Item page too.** The price in the item sidebar shows the real total as well, and so do the seller's other items and the similar items further down the page.
-- **Progress bar.** While prices are loading, a small bar in the lower right corner shows how many are done. It turns from teal to amber while Vinted is limiting requests, and disappears when everything is loaded.
+- **Progress bar.** While prices are loading, a small bar in the lower right corner shows how many are done. It turns from teal to amber while Vinted is limiting requests, with a countdown to when loading should continue, and disappears when everything is loaded.
 - **Free shipping and pickup-only** items are handled (`free shipping`, `pickup only`).
 - **Localised UI.** English, Italian, French, German and Spanish; other languages fall back to English.
 
