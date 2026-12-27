@@ -105,6 +105,7 @@
       freeShipping: 'free shipping',
       progress: 'Shipping prices',
       throttled: 'slowed down by Vinted',
+      continuesIn: 'continues in', // + "23 s"
     },
     it: {
       inclShipping: 'incl. sped.',
@@ -118,6 +119,7 @@
       freeShipping: 'spedizione gratis',
       progress: 'Prezzi di spedizione',
       throttled: 'rallentato da Vinted',
+      continuesIn: 'riprende tra', // + "23 s"
     },
     fr: {
       inclShipping: 'livraison incl.',
@@ -131,6 +133,7 @@
       freeShipping: 'livraison gratuite',
       progress: 'Frais de livraison',
       throttled: 'ralenti par Vinted',
+      continuesIn: 'reprise dans', // + "23 s"
     },
     de: {
       inclShipping: 'inkl. Versand',
@@ -144,6 +147,7 @@
       freeShipping: 'kostenloser Versand',
       progress: 'Versandpreise',
       throttled: 'von Vinted gedrosselt',
+      continuesIn: 'weiter in', // + "23 s"
     },
     es: {
       inclShipping: 'envío incl.',
@@ -157,6 +161,7 @@
       freeShipping: 'envío gratis',
       progress: 'Precios de envío',
       throttled: 'ralentizado por Vinted',
+      continuesIn: 'sigue en', // + "23 s"
     },
   };
 
@@ -185,6 +190,7 @@
   let passedCalls = 0; // calls that got through since the level last changed
   let backoffRound = 0;
   let backoffTimer = null;
+  let resetAt = 0; // while blocked: when the limit should be lifted, 0 = calls are getting through
 
   // price element -> id of the listing whose price it is waiting for
   const waitingFor = new WeakMap();
@@ -237,7 +243,8 @@
 
   function backOff() {
     const delay = Math.min(BACKOFF_BASE_MS * 2 ** throttleLevel, BACKOFF_MAX_MS) * (1 + Math.random() * 0.2);
-    const untilReset = LIMIT_WINDOW_MS - (Date.now() % LIMIT_WINDOW_MS) + LIMIT_RESET_MARGIN_MS;
+    const untilReset = LIMIT_WINDOW_MS - ((Date.now() - LIMIT_RESET_MARGIN_MS) % LIMIT_WINDOW_MS);
+    resetAt = Date.now() + untilReset;
     // stop counting at the maximum, or getting back to full speed would take ever longer
     if (BACKOFF_BASE_MS * 2 ** (throttleLevel - 1) < BACKOFF_MAX_MS) throttleLevel++;
     passedCalls = 0;
@@ -262,6 +269,7 @@
         updateProgress();
         return;
       }
+      if (current) resetAt = 0;
       if (current && throttleLevel > 0 && ++passedCalls >= RECOVERY_CALLS) {
         passedCalls = 0;
         throttleLevel--;
@@ -547,6 +555,7 @@
   let bar = null;
   let showTimer = null;
   let hideTimer = null;
+  let countdownTimer = null;
 
   // Lives in a shadow root: the MutationObserver doesn't see its updates (they would trigger
   // endless scans) and Vinted's styles don't reach it.
@@ -571,12 +580,12 @@
       }
       .box.visible { opacity: 1; visibility: visible; }
       .text { display: flex; justify-content: space-between; gap: 8px; }
-      .count { font-variant-numeric: tabular-nums; white-space: nowrap; }
+      .count, .countdown { font-variant-numeric: tabular-nums; white-space: nowrap; }
       .track { height: 6px; margin-top: 6px; border-radius: 3px; background: #e5e5e5; overflow: hidden; }
       .fill { width: 0; height: 100%; border-radius: 3px; background: #007782; transition: width .2s, background-color .2s; }
-      .note { display: none; margin-top: 4px; color: #92400e; }
+      .note { display: none; margin-top: 4px; flex-wrap: wrap; justify-content: space-between; column-gap: 8px; color: #92400e; }
       .throttled .fill { background: #f59e0b; }
-      .throttled .note { display: block; }
+      .throttled .note { display: flex; }
     `);
     const box = add(root, 'div', 'box');
     box.setAttribute('role', 'progressbar');
@@ -586,8 +595,10 @@
     add(text, 'span', '', T.progress);
     const count = add(text, 'span', 'count');
     const fill = add(add(box, 'div', 'track'), 'div', 'fill');
-    add(box, 'div', 'note', T.throttled);
-    return { host, box, count, fill };
+    const note = add(box, 'div', 'note');
+    add(note, 'span', '', T.throttled);
+    const countdown = add(note, 'span', 'countdown');
+    return { host, box, count, fill, countdown };
   }
 
   function paintBar() {
@@ -598,6 +609,11 @@
     bar.box.setAttribute('aria-valuemax', total);
     bar.box.setAttribute('aria-valuenow', done);
     bar.box.classList.toggle('throttled', throttleLevel > 0);
+
+    clearTimeout(countdownTimer);
+    const left = resetAt - Date.now();
+    bar.countdown.textContent = left > 0 ? `${T.continuesIn} ${Math.ceil(left / 1000)} s` : '';
+    if (left > 0) countdownTimer = setTimeout(paintBar, left % 1000 || 1000); // when the number changes
   }
 
   function showBar() {
@@ -610,6 +626,7 @@
 
   function hideBar() {
     hideTimer = null;
+    clearTimeout(countdownTimer);
     progress.total = progress.done = 0;
     if (bar) bar.box.classList.remove('visible');
   }
